@@ -19,6 +19,8 @@ import org.springframework.kafka.annotation.KafkaListener;
 import org.springframework.kafka.core.KafkaTemplate;
 import org.springframework.stereotype.Component;
 
+import io.micrometer.core.instrument.MeterRegistry;
+import io.micrometer.core.instrument.Timer;
 import tools.jackson.databind.json.JsonMapper;
 
 @Component
@@ -29,6 +31,7 @@ public class ValidacionListener {
     private final VentaValidator validator;
     private final KafkaTemplate<String, String> kafka;
     private final JsonMapper json;
+    private final MeterRegistry metricas;
     private final String topicValidadas;
     private final String topicDlq;
     private final String topicRechazadas;
@@ -36,12 +39,14 @@ public class ValidacionListener {
     public ValidacionListener(VentaValidator validator,
                               KafkaTemplate<String, String> kafka,
                               JsonMapper json,
+                              MeterRegistry metricas,
                               @Value("${app.topics.validadas}") String topicValidadas,
                               @Value("${app.topics.dlq}") String topicDlq,
                               @Value("${app.topics.rechazadas}") String topicRechazadas) {
         this.validator = validator;
         this.kafka = kafka;
         this.json = json;
+        this.metricas = metricas;
         this.topicValidadas = topicValidadas;
         this.topicDlq = topicDlq;
         this.topicRechazadas = topicRechazadas;
@@ -49,17 +54,24 @@ public class ValidacionListener {
 
     @KafkaListener(topics = "${app.topics.raw}")
     public void procesar(ConsumerRecord<String, String> record) throws Exception {
-        String payload = record.value();
-        VentaValidator.Resultado r = (payload == null)
-                ? VentaValidator.Resultado.rechazo(null, null, "PAYLOAD_VACIO")
-                : validator.validar(payload);
+        Timer.Sample muestra = Timer.start(metricas);
+        try {
+            String payload = record.value();
+            VentaValidator.Resultado r = (payload == null)
+                    ? VentaValidator.Resultado.rechazo(null, null, "PAYLOAD_VACIO")
+                    : validator.validar(payload);
 
-        if (r.valido()) {
-            kafka.send(topicValidadas, r.storeId(), r.payloadNormalizado()).get(10, TimeUnit.SECONDS);
-            log.info("VALIDA eventId={} correlationId={}", r.eventId(), r.correlationId());
-            return;
+            if (r.valido()) {
+                kafka.send(topicValidadas, r.storeId(), r.payloadNormalizado()).get(10, TimeUnit.SECONDS);
+                metricas.counter("ventas.validadas").increment();
+                log.info("VALIDA eventId={} correlationId={}", r.eventId(), r.correlationId());
+                return;
+            }
+            rechazar(record, r);
+            metricas.counter("ventas.rechazadas", "motivo", r.motivo()).increment();
+        } finally {
+            muestra.stop(metricas.timer("ventas.validacion.duracion"));
         }
-        rechazar(record, r);
     }
 
     private void rechazar(ConsumerRecord<String, String> record, VentaValidator.Resultado r) throws Exception {
